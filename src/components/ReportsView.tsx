@@ -63,8 +63,11 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ token, workspace }) =>
   const totalMonthExpense = monthExpenses.reduce((acc, e) => acc + e.amount, 0);
 
   const handleDownloadCsv = async () => {
-    const res = await fetch('/api/reports/export/csv', {
-      headers: { Authorization: `Bearer ${token}` },
+    const headers: Record<string, string> = { 'X-Requested-With': 'SplitNest' };
+    if (token) headers.Authorization = `Bearer ${token}`;
+    const res = await fetch(`/api/reports/export/csv?month=${encodeURIComponent(selectedMonth)}`, {
+      credentials: 'include',
+      headers,
     });
     const blob = await res.blob();
     const url = URL.createObjectURL(blob);

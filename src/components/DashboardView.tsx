@@ -6,10 +6,13 @@ import {
   Clock,
   QrCode,
   ShieldAlert,
+  Smartphone,
   Upload,
 } from 'lucide-react';
 import { apiFetch, formatInr, formatMonthLabel } from '../utils/format';
+import { buildUpiPayLink, extractUpiIdFromQrDataUrl, isValidUpiId } from '../utils/upi';
 import { CategoryBarChart, MonthlyTrendChart } from './Charts';
+import { UpiPayModal } from './UpiPayModal';
 import type { SettlementSuggestion, WorkspacePayload } from '../types/splitnest';
 
 interface DashboardViewProps {
@@ -60,9 +63,16 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       if (!dataUrl) return;
       setUploadingQr(true);
       try {
+        const detectedUpi = !workspace.user.upiId ? await extractUpiIdFromQrDataUrl(dataUrl) : null;
         const ws = await apiFetch<WorkspacePayload>(
           '/api/profile/qr',
-          { method: 'PUT', body: JSON.stringify({ qrCodeDataUrl: dataUrl }) },
+          {
+            method: 'PUT',
+            body: JSON.stringify({
+              qrCodeDataUrl: dataUrl,
+              ...(detectedUpi ? { upiId: detectedUpi } : {}),
+            }),
+          },
           token
         );
         onUpdated(ws);
@@ -216,39 +226,58 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </div>
           ) : (
             <div className="divide-y divide-slate-100">
-              {dash.myPayables.map((p, idx) => (
-                <div key={idx} className="py-3 flex items-center justify-between gap-3">
-                  <div>
-                    <div className="text-sm font-semibold text-slate-900">Pay {p.receiverName}</div>
-                    <div className="text-xs text-slate-500">
-                      {p.receiverUpiId ? `UPI: ${p.receiverUpiId}` : 'Scan uploaded QR to pay'}
+              {dash.myPayables.map((p, idx) => {
+                const upiUrl = isValidUpiId(p.receiverUpiId)
+                  ? buildUpiPayLink('any', {
+                      upiId: p.receiverUpiId,
+                      payeeName: p.receiverName,
+                      amount: p.amount,
+                      note: `SplitNest ${workspace.group?.groupName || ''}`,
+                    })
+                  : null;
+                return (
+                  <div key={idx} className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                    <div>
+                      <div className="text-sm font-semibold text-slate-900">Pay {p.receiverName}</div>
+                      <div className="text-xs text-slate-500">
+                        {p.receiverUpiId ? `UPI: ${p.receiverUpiId}` : 'Scan uploaded QR to pay'}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="text-sm font-bold font-mono tabular-nums text-red-700 mr-1">
+                        {formatInr(p.amount)}
+                      </span>
+                      {upiUrl && (
+                        <a
+                          href={upiUrl}
+                          className="px-2.5 py-1.5 text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg inline-flex items-center gap-1"
+                        >
+                          <Smartphone className="w-3.5 h-3.5" />
+                          <span>Pay UPI</span>
+                        </a>
+                      )}
+                      {(p.receiverQrCodeDataUrl || upiUrl) ? (
+                        <button
+                          type="button"
+                          onClick={() => setQrPreviewItem(p)}
+                          className="px-2.5 py-1.5 text-xs font-semibold bg-slate-900 hover:bg-slate-800 text-white rounded-lg inline-flex items-center gap-1"
+                        >
+                          <QrCode className="w-3.5 h-3.5" />
+                          <span>QR &amp; Apps</span>
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => onNavigate('settlements')}
+                          className="px-2.5 py-1.5 text-xs font-semibold bg-slate-100 hover:bg-slate-200 text-slate-800 rounded-lg"
+                        >
+                          Mark Paid
+                        </button>
+                      )}
                     </div>
                   </div>
-                  <div className="flex items-center gap-2.5">
-                    <span className="text-sm font-bold font-mono tabular-nums text-red-700">
-                      {formatInr(p.amount)}
-                    </span>
-                    {p.receiverQrCodeDataUrl ? (
-                      <button
-                        type="button"
-                        onClick={() => setQrPreviewItem(p)}
-                        className="px-2.5 py-1.5 text-xs font-semibold bg-slate-900 hover:bg-slate-800 text-white rounded-lg inline-flex items-center gap-1"
-                      >
-                        <QrCode className="w-3.5 h-3.5" />
-                        <span>View QR</span>
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => onNavigate('settlements')}
-                        className="px-2.5 py-1.5 text-xs font-semibold bg-slate-100 hover:bg-slate-200 text-slate-800 rounded-lg"
-                      >
-                        Mark Paid
-                      </button>
-                    )}
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>
@@ -444,51 +473,21 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         )}
       </div>
 
-      {/* QR Code Preview Modal */}
-      {qrPreviewItem && qrPreviewItem.receiverQrCodeDataUrl && (
-        <div
-          className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4"
-          onClick={() => setQrPreviewItem(null)}
-        >
-          <div
-            className="bg-white border border-slate-200 rounded-xl p-6 max-w-sm w-full space-y-4 text-center"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div>
-              <div className="text-base font-bold text-slate-900">Pay {qrPreviewItem.receiverName}</div>
-              <div className="text-lg font-bold font-mono tabular-nums text-red-700 mt-1">
-                {formatInr(qrPreviewItem.amount)}
-              </div>
-              {qrPreviewItem.receiverUpiId && (
-                <div className="text-xs font-mono text-slate-500 mt-0.5">UPI: {qrPreviewItem.receiverUpiId}</div>
-              )}
-            </div>
-            <img
-              src={qrPreviewItem.receiverQrCodeDataUrl}
-              alt={`${qrPreviewItem.receiverName} payment QR`}
-              className="w-56 h-56 mx-auto object-contain rounded-lg border border-slate-200 bg-white p-2"
-            />
-            <div className="flex gap-2 pt-2">
-              <button
-                type="button"
-                onClick={() => {
-                  setQrPreviewItem(null);
-                  onNavigate('settlements');
-                }}
-                className="flex-1 py-2 px-3 text-xs font-semibold bg-slate-900 text-white rounded-lg"
-              >
-                Go to Mark Paid
-              </button>
-              <button
-                type="button"
-                onClick={() => setQrPreviewItem(null)}
-                className="py-2 px-3 text-xs font-semibold text-slate-700 border border-slate-300 rounded-lg"
-              >
-                Close
-              </button>
-            </div>
-          </div>
-        </div>
+      {/* QR & Mobile UPI Payment Modal */}
+      {qrPreviewItem && (
+        <UpiPayModal
+          payeeName={qrPreviewItem.receiverName}
+          upiId={qrPreviewItem.receiverUpiId}
+          qrCodeDataUrl={qrPreviewItem.receiverQrCodeDataUrl}
+          amount={qrPreviewItem.amount}
+          note={`SplitNest ${workspace.group?.groupName || ''}`}
+          primaryActionLabel="Go to Mark Paid"
+          onPrimaryAction={() => {
+            setQrPreviewItem(null);
+            onNavigate('settlements');
+          }}
+          onClose={() => setQrPreviewItem(null)}
+        />
       )}
     </div>
   );

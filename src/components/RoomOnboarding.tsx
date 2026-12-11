@@ -1,11 +1,15 @@
 import React, { useState } from 'react';
 import { Home, UserPlus, LogOut, MailCheck, QrCode, Upload, CheckCircle2 } from 'lucide-react';
 import { apiFetch } from '../utils/format';
+import { extractUpiIdFromQrDataUrl } from '../utils/upi';
 import type { WorkspacePayload } from '../types/splitnest';
 
 interface RoomOnboardingProps {
   token: string;
   workspace: WorkspacePayload;
+  initialInviteCode?: string;
+  activationNotice?: string | null;
+  onDismissNotice?: () => void;
   onUpdated: (workspace: WorkspacePayload) => void;
   onLogout: () => void;
 }
@@ -13,6 +17,9 @@ interface RoomOnboardingProps {
 export const RoomOnboarding: React.FC<RoomOnboardingProps> = ({
   token,
   workspace,
+  initialInviteCode,
+  activationNotice,
+  onDismissNotice,
   onUpdated,
   onLogout,
 }) => {
@@ -20,7 +27,7 @@ export const RoomOnboarding: React.FC<RoomOnboardingProps> = ({
   const [groupName, setGroupName] = useState('');
   const [addressLabel, setAddressLabel] = useState('');
   const [monthlyBudgetTarget, setMonthlyBudgetTarget] = useState('');
-  const [inviteCode, setInviteCode] = useState('');
+  const [inviteCode, setInviteCode] = useState(initialInviteCode || '');
   const [upiId, setUpiId] = useState(workspace.user.upiId || '');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -102,11 +109,19 @@ export const RoomOnboarding: React.FC<RoomOnboardingProps> = ({
       if (!dataUrl) return;
       setLoading(true);
       try {
+        let detectedUpi = upiId;
+        if (!detectedUpi.trim()) {
+          const found = await extractUpiIdFromQrDataUrl(dataUrl);
+          if (found) {
+            detectedUpi = found;
+            setUpiId(found);
+          }
+        }
         const ws = await apiFetch<WorkspacePayload>(
           '/api/profile/qr',
           {
             method: 'PUT',
-            body: JSON.stringify({ qrCodeDataUrl: dataUrl, upiId }),
+            body: JSON.stringify({ qrCodeDataUrl: dataUrl, upiId: detectedUpi }),
           },
           token
         );
@@ -141,6 +156,19 @@ export const RoomOnboarding: React.FC<RoomOnboardingProps> = ({
           </button>
         </div>
 
+        {activationNotice && (
+          <div className="p-3.5 rounded-lg bg-emerald-50 border border-emerald-200 text-sm text-emerald-900 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600" />
+              <span>{activationNotice}</span>
+            </div>
+            {onDismissNotice && (
+              <button type="button" onClick={onDismissNotice} className="text-xs font-semibold text-emerald-700 hover:underline">
+                Dismiss
+              </button>
+            )}
+          </div>
+        )}
         {error && (
           <div className="p-3.5 rounded-lg bg-red-50 border border-red-200 text-sm text-red-700">
             {error}

@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
-import { CheckCircle2, QrCode, ShieldCheck, Trash2, Upload } from 'lucide-react';
+import { CheckCircle2, KeyRound, QrCode, ShieldCheck, Trash2, Upload } from 'lucide-react';
 import { apiFetch } from '../utils/format';
+import { extractUpiIdFromQrDataUrl } from '../utils/upi';
 import type { WorkspacePayload } from '../types/splitnest';
 
 interface ProfileViewProps {
@@ -19,6 +20,11 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   const [upiId, setUpiId] = useState(workspace.user.upiId);
   const [qrPreview, setQrPreview] = useState<string | null>(workspace.user.qrCodeDataUrl);
   const [joinCode, setJoinCode] = useState('');
+
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -51,9 +57,17 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       setError(null);
       setMessage(null);
       try {
+        let nextUpiId = upiId;
+        if (!nextUpiId.trim()) {
+          const detected = await extractUpiIdFromQrDataUrl(dataUrl);
+          if (detected) {
+            nextUpiId = detected;
+            setUpiId(detected);
+          }
+        }
         const ws = await apiFetch<WorkspacePayload>(
           '/api/profile/qr',
-          { method: 'PUT', body: JSON.stringify({ qrCodeDataUrl: dataUrl, upiId }) },
+          { method: 'PUT', body: JSON.stringify({ qrCodeDataUrl: dataUrl, upiId: nextUpiId }) },
           token
         );
         setMessage('Payment QR code uploaded and visible to room members.');
@@ -114,6 +128,35 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     }
   };
 
+  const handleChangePassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setMessage(null);
+    if (newPassword !== confirmPassword) {
+      setError('New password and confirmation do not match.');
+      return;
+    }
+    setSaving(true);
+    try {
+      await apiFetch<{ ok: boolean }>(
+        '/api/profile/password',
+        {
+          method: 'PUT',
+          body: JSON.stringify({ currentPassword, newPassword }),
+        },
+        token
+      );
+      setCurrentPassword('');
+      setNewPassword('');
+      setConfirmPassword('');
+      setMessage('Password updated successfully.');
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const handleSwitchGroup = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
@@ -143,7 +186,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       <div>
         <h1 className="text-2xl font-bold text-slate-900 tracking-tight">Profile &amp; Payment QR</h1>
         <p className="text-sm text-slate-500 mt-0.5">
-          Manage your payment QR code, UPI details, and personal room account
+          Manage your payment QR code, UPI ID for mobile deep-link payments, and account security
         </p>
       </div>
 
@@ -155,7 +198,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             <h2>Your Payment QR Code</h2>
           </div>
           <p className="text-xs text-slate-500 leading-relaxed">
-            Whenever you buy groceries or household items for the room, roommates scan this QR code to pay their share directly to you.
+            Whenever you buy groceries or household items for the room, roommates can scan this QR code or launch any mobile UPI app using your UPI ID.
           </p>
 
           {qrPreview ? (
@@ -250,12 +293,14 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 />
               </div>
               <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">UPI ID</label>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  UPI ID (Enables 1-Tap Mobile App Pay)
+                </label>
                 <input
                   type="text"
                   value={upiId}
                   onChange={(e) => setUpiId(e.target.value)}
-                  placeholder="name@upi"
+                  placeholder="name@okbank"
                   className="w-full px-3.5 py-2 text-sm font-mono border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-slate-900/10 focus:border-slate-900"
                 />
               </div>
@@ -275,6 +320,49 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 </span>
               )}
             </div>
+          </form>
+
+          {/* Change Password */}
+          <form onSubmit={handleChangePassword} className="bg-white border border-slate-200 rounded-xl p-6 space-y-3">
+            <div className="flex items-center gap-2 font-bold text-slate-900">
+              <KeyRound className="w-4 h-4" />
+              <h2 className="text-base">Update Password</h2>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <input
+                type="password"
+                required
+                value={currentPassword}
+                onChange={(e) => setCurrentPassword(e.target.value)}
+                placeholder="Current password"
+                className="px-3.5 py-2 text-sm border border-slate-300 rounded-lg"
+              />
+              <input
+                type="password"
+                required
+                minLength={6}
+                value={newPassword}
+                onChange={(e) => setNewPassword(e.target.value)}
+                placeholder="New password (6+ chars)"
+                className="px-3.5 py-2 text-sm border border-slate-300 rounded-lg"
+              />
+              <input
+                type="password"
+                required
+                minLength={6}
+                value={confirmPassword}
+                onChange={(e) => setConfirmPassword(e.target.value)}
+                placeholder="Confirm new password"
+                className="px-3.5 py-2 text-sm border border-slate-300 rounded-lg"
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={saving}
+              className="px-4 py-2 text-xs font-semibold bg-white hover:bg-slate-50 text-slate-900 border border-slate-300 rounded-lg"
+            >
+              Change Password
+            </button>
           </form>
 
           {workspace.user.accountRole === 'ROOM_MEMBER' && (

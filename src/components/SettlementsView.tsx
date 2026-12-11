@@ -1,6 +1,8 @@
 import React, { useMemo, useState } from 'react';
-import { CheckCircle2, Clock, ArrowRight, QrCode, X } from 'lucide-react';
+import { CheckCircle2, Clock, ArrowRight, QrCode, Smartphone, AlertTriangle } from 'lucide-react';
 import { apiFetch, formatInr } from '../utils/format';
+import { buildUpiPayLink, isValidUpiId } from '../utils/upi';
+import { UpiPayModal } from './UpiPayModal';
 import type { SettlementSuggestion, WorkspacePayload } from '../types/splitnest';
 
 interface SettlementsViewProps {
@@ -105,6 +107,25 @@ export const SettlementsView: React.FC<SettlementsViewProps> = ({
     }
   };
 
+  const handleDispute = async (settlementId: number) => {
+    setError(null);
+    setMessage(null);
+    setBusy(true);
+    try {
+      const ws = await apiFetch<WorkspacePayload>(
+        `/api/settlements/${settlementId}/dispute`,
+        { method: 'POST', body: JSON.stringify({ reason: 'Amount not credited yet' }) },
+        token
+      );
+      setMessage('Payment flagged as not received. The sender has been notified.');
+      onUpdated(ws);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
       <div>
@@ -159,18 +180,34 @@ export const SettlementsView: React.FC<SettlementsViewProps> = ({
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-2.5 flex-wrap">
-                      <span className="text-base font-bold font-mono tabular-nums text-red-700">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="text-base font-bold font-mono tabular-nums text-red-700 mr-1">
                         {formatInr(s.amount)}
                       </span>
-                      {s.receiverQrCodeDataUrl && (
+                      {isValidUpiId(s.receiverUpiId) && (
+                        <a
+                          href={
+                            buildUpiPayLink('any', {
+                              upiId: s.receiverUpiId,
+                              payeeName: s.receiverName,
+                              amount: s.amount,
+                              note: `SplitNest ${workspace.group?.groupName || ''}`,
+                            }) || '#'
+                          }
+                          className="px-3 py-1.5 text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg inline-flex items-center gap-1"
+                        >
+                          <Smartphone className="w-3.5 h-3.5" />
+                          <span>Open UPI App</span>
+                        </a>
+                      )}
+                      {(s.receiverQrCodeDataUrl || isValidUpiId(s.receiverUpiId)) && (
                         <button
                           type="button"
                           onClick={() => setQrModalSuggestion(s)}
                           className="px-3 py-1.5 text-xs font-semibold text-slate-800 bg-slate-100 hover:bg-slate-200 rounded-lg inline-flex items-center gap-1"
                         >
                           <QrCode className="w-3.5 h-3.5" />
-                          <span>Scan QR</span>
+                          <span>QR &amp; Apps</span>
                         </button>
                       )}
                       {!isEditingThis && (
@@ -420,6 +457,11 @@ export const SettlementsView: React.FC<SettlementsViewProps> = ({
                             <CheckCircle2 className="w-3.5 h-3.5" />
                             <span>Confirmed</span>
                           </span>
+                        ) : s.status === 'DISPUTED' ? (
+                          <span className="inline-flex items-center gap-1 text-red-700">
+                            <AlertTriangle className="w-3.5 h-3.5" />
+                            <span>Not Received</span>
+                          </span>
                         ) : (
                           <span className="inline-flex items-center gap-1 text-amber-700">
                             <Clock className="w-3.5 h-3.5" />
@@ -430,19 +472,33 @@ export const SettlementsView: React.FC<SettlementsViewProps> = ({
                       <td className="py-3 text-right font-mono tabular-nums font-bold text-slate-900">
                         {formatInr(s.amount)}
                       </td>
-                      <td className="py-3 text-right">
+                      <td className="py-3 text-right whitespace-nowrap">
                         {canConfirm ? (
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={() => handleConfirm(s.id)}
-                            className="px-3 py-1.5 text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg"
-                          >
-                            Confirm Receipt
-                          </button>
+                          <div className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => handleConfirm(s.id)}
+                              className="px-3 py-1.5 text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg"
+                            >
+                              Confirm Receipt
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => handleDispute(s.id)}
+                              className="px-2.5 py-1.5 text-xs font-semibold text-red-700 bg-white border border-red-200 hover:bg-red-50 rounded-lg"
+                            >
+                              Not Received
+                            </button>
+                          </div>
                         ) : (
                           <span className="text-xs text-slate-400">
-                            {s.status === 'CONFIRMED' ? s.confirmedAt?.slice(0, 10) : 'Pending receiver'}
+                            {s.status === 'CONFIRMED'
+                              ? s.confirmedAt?.slice(0, 10)
+                              : s.status === 'DISPUTED'
+                              ? 'Flagged'
+                              : 'Pending receiver'}
                           </span>
                         )}
                       </td>
@@ -476,46 +532,22 @@ export const SettlementsView: React.FC<SettlementsViewProps> = ({
         )}
       </div>
 
-      {/* QR Code Scanner Modal */}
-      {qrModalSuggestion && qrModalSuggestion.receiverQrCodeDataUrl && (
-        <div
-          className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4"
-          onClick={() => setQrModalSuggestion(null)}
-        >
-          <div
-            className="bg-white border border-slate-200 rounded-xl p-6 max-w-sm w-full text-center space-y-4"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between">
-              <div className="text-sm font-bold text-slate-900">Scan &amp; Pay {qrModalSuggestion.receiverName}</div>
-              <button type="button" onClick={() => setQrModalSuggestion(null)} className="text-slate-400 hover:text-slate-700">
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <div className="text-xl font-bold font-mono tabular-nums text-red-700">
-              {formatInr(qrModalSuggestion.amount)}
-            </div>
-            <img
-              src={qrModalSuggestion.receiverQrCodeDataUrl}
-              alt={`${qrModalSuggestion.receiverName} Payment QR`}
-              className="w-56 h-56 mx-auto object-contain rounded-lg border border-slate-200 p-2 bg-white"
-            />
-            {qrModalSuggestion.receiverUpiId && (
-              <div className="text-xs font-mono text-slate-600">UPI: {qrModalSuggestion.receiverUpiId}</div>
-            )}
-            <button
-              type="button"
-              onClick={() => {
-                setPayingSuggestion(qrModalSuggestion);
-                setPayAmount(String(qrModalSuggestion.amount));
-                setQrModalSuggestion(null);
-              }}
-              className="w-full py-2 px-4 text-xs font-semibold bg-slate-900 hover:bg-slate-800 text-white rounded-lg"
-            >
-              I Have Paid — Mark as Paid
-            </button>
-          </div>
-        </div>
+      {/* Mobile UPI & QR Scanner Modal */}
+      {qrModalSuggestion && (
+        <UpiPayModal
+          payeeName={qrModalSuggestion.receiverName}
+          upiId={qrModalSuggestion.receiverUpiId}
+          qrCodeDataUrl={qrModalSuggestion.receiverQrCodeDataUrl}
+          amount={qrModalSuggestion.amount}
+          note={`SplitNest ${workspace.group?.groupName || ''}`}
+          primaryActionLabel="I Have Paid — Mark as Paid"
+          onPrimaryAction={() => {
+            setPayingSuggestion(qrModalSuggestion);
+            setPayAmount(String(qrModalSuggestion.amount));
+            setQrModalSuggestion(null);
+          }}
+          onClose={() => setQrModalSuggestion(null)}
+        />
       )}
     </div>
   );

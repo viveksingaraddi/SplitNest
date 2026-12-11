@@ -10,9 +10,10 @@ import {
   Clock,
   AlertCircle,
   QrCode,
-  X,
 } from 'lucide-react';
 import { apiFetch, formatInr } from '../utils/format';
+import { isValidUpiId } from '../utils/upi';
+import { UpiPayModal } from './UpiPayModal';
 import type { ExpenseView, WorkspacePayload } from '../types/splitnest';
 
 interface ExpensesViewProps {
@@ -35,7 +36,8 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
   const [expandedId, setExpandedId] = useState<number | null>(null);
   const [editingExpenseId, setEditingExpenseId] = useState<number | null>(null);
   const [editedShares, setEditedShares] = useState<Record<string, string>>({});
-  const [verifyNote, setVerifyNote] = useState('');
+  const [verifyNotes, setVerifyNotes] = useState<Record<number, string>>({});
+  const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
   const [receiptPreview, setReceiptPreview] = useState<ExpenseView | null>(null);
   const [qrPreviewExp, setQrPreviewExp] = useState<ExpenseView | null>(null);
   const [busy, setBusy] = useState(false);
@@ -118,12 +120,12 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
         `/api/expenses/${exp.id}/verify`,
         {
           method: 'POST',
-          body: JSON.stringify({ decision, note: verifyNote, memberShares }),
+          body: JSON.stringify({ decision, note: verifyNotes[exp.id] || '', memberShares }),
         },
         token
       );
       setEditingExpenseId(null);
-      setVerifyNote('');
+      setVerifyNotes((prev) => ({ ...prev, [exp.id]: '' }));
       setMessage(
         decision === 'VERIFIED'
           ? `Shares for "${exp.title}" verified and approved.`
@@ -145,6 +147,7 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
         { method: 'DELETE' },
         token
       );
+      setConfirmDeleteId(null);
       onUpdated(ws);
     } catch (err) {
       setError((err as Error).message);
@@ -295,14 +298,14 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
                         </td>
                         <td className="px-4 py-3 whitespace-nowrap">
                           <div className="text-slate-800 font-medium">{exp.paidByName}</div>
-                          {exp.paidByQrCodeDataUrl && (
+                          {(exp.paidByQrCodeDataUrl || isValidUpiId(exp.paidByUpiId)) && (
                             <button
                               type="button"
                               onClick={() => setQrPreviewExp(exp)}
-                              className="text-[11px] font-semibold text-slate-700 hover:underline inline-flex items-center gap-1 mt-0.5"
+                              className="text-[11px] font-semibold text-emerald-700 hover:underline inline-flex items-center gap-1 mt-0.5"
                             >
                               <QrCode className="w-3 h-3" />
-                              <span>Pay via QR</span>
+                              <span>Pay via UPI / QR</span>
                             </button>
                           )}
                         </td>
@@ -356,14 +359,33 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
                               {isExpanded ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
                             </button>
                             {canDelete && (
-                              <button
-                                type="button"
-                                onClick={() => handleDelete(exp.id)}
-                                title="Delete Expense"
-                                className="p-1.5 text-slate-400 hover:text-red-700 rounded hover:bg-red-50"
-                              >
-                                <Trash2 className="w-4 h-4" />
-                              </button>
+                              confirmDeleteId === exp.id ? (
+                                <div className="inline-flex items-center gap-1 ml-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDelete(exp.id)}
+                                    className="px-2 py-1 text-[11px] font-semibold bg-red-600 text-white rounded"
+                                  >
+                                    Confirm
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmDeleteId(null)}
+                                    className="px-1.5 py-1 text-[11px] text-slate-600 hover:text-slate-900"
+                                  >
+                                    Cancel
+                                  </button>
+                                </div>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteId(exp.id)}
+                                  title="Delete Expense"
+                                  className="p-1.5 text-slate-400 hover:text-red-700 rounded hover:bg-red-50"
+                                >
+                                  <Trash2 className="w-4 h-4" />
+                                </button>
+                              )
                             )}
                           </div>
                         </td>
@@ -460,8 +482,10 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
                                 <div className="flex flex-wrap items-center gap-2">
                                   <input
                                     type="text"
-                                    value={verifyNote}
-                                    onChange={(e) => setVerifyNote(e.target.value)}
+                                    value={verifyNotes[exp.id] || ''}
+                                    onChange={(e) =>
+                                      setVerifyNotes((prev) => ({ ...prev, [exp.id]: e.target.value }))
+                                    }
                                     placeholder="Admin verification note (optional)"
                                     className="px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-lg w-52"
                                   />
@@ -514,26 +538,19 @@ export const ExpensesView: React.FC<ExpensesViewProps> = ({
         </div>
       )}
 
-      {qrPreviewExp && qrPreviewExp.paidByQrCodeDataUrl && (
-        <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4" onClick={() => setQrPreviewExp(null)}>
-          <div className="bg-white border border-slate-200 rounded-xl p-6 max-w-sm w-full text-center space-y-3" onClick={(e) => e.stopPropagation()}>
-            <div className="flex items-center justify-between">
-              <div className="text-sm font-bold text-slate-900">Pay {qrPreviewExp.paidByName}</div>
-              <button type="button" onClick={() => setQrPreviewExp(null)} className="text-slate-400 hover:text-slate-700">
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <div className="text-xs text-slate-500">For: {qrPreviewExp.title}</div>
-            <img
-              src={qrPreviewExp.paidByQrCodeDataUrl}
-              alt={`${qrPreviewExp.paidByName} QR`}
-              className="w-56 h-56 mx-auto object-contain rounded-lg border border-slate-200 p-2"
-            />
-            {qrPreviewExp.paidByUpiId && (
-              <div className="text-xs font-mono text-slate-600">UPI: {qrPreviewExp.paidByUpiId}</div>
-            )}
-          </div>
-        </div>
+      {qrPreviewExp && (
+        <UpiPayModal
+          payeeName={qrPreviewExp.paidByName}
+          upiId={qrPreviewExp.paidByUpiId}
+          qrCodeDataUrl={qrPreviewExp.paidByQrCodeDataUrl}
+          amount={
+            qrPreviewExp.paidByUserId !== workspace.user.id
+              ? qrPreviewExp.splits.find((s) => s.userId === workspace.user.id && !s.excluded)?.shareAmount
+              : undefined
+          }
+          note={`SplitNest: ${qrPreviewExp.title}`}
+          onClose={() => setQrPreviewExp(null)}
+        />
       )}
     </div>
   );

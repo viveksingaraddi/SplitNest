@@ -12,6 +12,7 @@ import {
   X,
   Bell,
   HelpCircle,
+  CheckCircle2,
 } from 'lucide-react';
 import { apiFetch } from './utils/format';
 import { AuthScreen } from './components/AuthScreen';
@@ -27,8 +28,6 @@ import { ReportsView } from './components/ReportsView';
 import { ProfileView } from './components/ProfileView';
 import type { WorkspacePayload } from './types/splitnest';
 
-const TOKEN_KEY = 'splitnest_session_token';
-
 type NavTab = 'dashboard' | 'room' | 'expenses' | 'contributions' | 'settlements' | 'reports' | 'profile';
 
 const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: React.ComponentType<{ className?: string }> }> = [
@@ -42,9 +41,9 @@ const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: React.ComponentType<{ 
 ];
 
 export default function App() {
-  const [token, setToken] = useState<string | null>(() => localStorage.getItem(TOKEN_KEY));
+  const [token, setToken] = useState<string | null>(null);
   const [workspace, setWorkspace] = useState<WorkspacePayload | null>(null);
-  const [loadingSession, setLoadingSession] = useState<boolean>(!!localStorage.getItem(TOKEN_KEY));
+  const [loadingSession, setLoadingSession] = useState<boolean>(true);
   const [activeTab, setActiveTab] = useState<NavTab>('dashboard');
   const [selectedMonth, setSelectedMonth] = useState<string>(new Date().toISOString().slice(0, 7));
   const [showAddExpense, setShowAddExpense] = useState(false);
@@ -52,13 +51,53 @@ export default function App() {
   const [notifOpen, setNotifOpen] = useState(false);
   const [showTour, setShowTour] = useState(false);
 
+  const [resetToken, setResetToken] = useState<string | null>(null);
+  const [initialInviteCode, setInitialInviteCode] = useState<string>('');
+  const [activationNotice, setActivationNotice] = useState<string | null>(null);
+  const [activationError, setActivationError] = useState<string | null>(null);
+
   useEffect(() => {
-    if (!token) {
+    const params = new URLSearchParams(window.location.search);
+    const actTok = params.get('activate');
+    const rstTok = params.get('reset');
+    const invCode = params.get('invite');
+
+    if (actTok || rstTok || invCode) {
+      window.history.replaceState({}, '', window.location.pathname);
+    }
+    if (invCode) {
+      setInitialInviteCode(invCode.trim().toUpperCase());
+    }
+
+    if (actTok) {
+      setLoadingSession(true);
+      apiFetch<{ token: string; workspace: WorkspacePayload }>('/api/auth/activate', {
+        method: 'POST',
+        body: JSON.stringify({ token: actTok }),
+      })
+        .then((res) => {
+          setToken(res.token);
+          setWorkspace(res.workspace);
+          setActivationNotice('Email verified! Your SplitNest account is now active.');
+          if (res.workspace.group && !res.workspace.user.tourCompleted) {
+            setShowTour(true);
+          }
+        })
+        .catch((err: Error) => {
+          setActivationError(err.message);
+        })
+        .finally(() => setLoadingSession(false));
+      return;
+    }
+
+    if (rstTok) {
+      setResetToken(rstTok);
       setLoadingSession(false);
       return;
     }
+
     setLoadingSession(true);
-    apiFetch<WorkspacePayload>(`/api/workspace?month=${encodeURIComponent(selectedMonth)}`, {}, token)
+    apiFetch<WorkspacePayload>(`/api/workspace?month=${encodeURIComponent(selectedMonth)}`)
       .then((ws) => {
         setWorkspace(ws);
         if (ws.group && !ws.user.tourCompleted) {
@@ -66,17 +105,23 @@ export default function App() {
         }
       })
       .catch(() => {
-        localStorage.removeItem(TOKEN_KEY);
-        setToken(null);
         setWorkspace(null);
       })
       .finally(() => setLoadingSession(false));
-  }, [token, selectedMonth]);
+  }, []);
+
+  const refreshMonthWorkspace = (month: string) => {
+    setSelectedMonth(month);
+    apiFetch<WorkspacePayload>(`/api/workspace?month=${encodeURIComponent(month)}`, {}, token)
+      .then((ws) => setWorkspace(ws))
+      .catch(() => {});
+  };
 
   const handleAuthenticated = (newToken: string, ws: WorkspacePayload) => {
-    localStorage.setItem(TOKEN_KEY, newToken);
     setToken(newToken);
     setWorkspace(ws);
+    setResetToken(null);
+    setActivationError(null);
     setActiveTab('dashboard');
     if (ws.group && !ws.user.tourCompleted) {
       setShowTour(true);
@@ -92,15 +137,10 @@ export default function App() {
   };
 
   const handleLogout = async () => {
-    if (token) {
-      await fetch('/api/auth/logout', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${token}` },
-      }).catch(() => {});
-    }
-    localStorage.removeItem(TOKEN_KEY);
+    await apiFetch<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }, token).catch(() => {});
     setToken(null);
     setWorkspace(null);
+    setActivationNotice(null);
     setShowTour(false);
   };
 
@@ -109,23 +149,29 @@ export default function App() {
     if (jumpTab) {
       setActiveTab(jumpTab as NavTab);
     }
-    if (token && workspace && !workspace.user.tourCompleted) {
-      const ws = await apiFetch<WorkspacePayload>('/api/profile/complete-tour', { method: 'POST' }, token).catch(() => null);
+    if (workspace && !workspace.user.tourCompleted) {
+      const ws = await apiFetch<WorkspacePayload>('/api/profile/complete-tour', { method: 'POST' }, token).catch(
+        () => null
+      );
       if (ws) setWorkspace(ws);
     }
   };
 
   const handleMarkNotifRead = async (notifId: number, targetTab: string) => {
-    if (!token) return;
-    const ws = await apiFetch<WorkspacePayload>(`/api/notifications/${notifId}/read`, { method: 'POST' }, token).catch(() => null);
+    const ws = await apiFetch<WorkspacePayload>(
+      `/api/notifications/${notifId}/read`,
+      { method: 'POST' },
+      token
+    ).catch(() => null);
     if (ws) setWorkspace(ws);
     setNotifOpen(false);
     if (targetTab) setActiveTab(targetTab as NavTab);
   };
 
   const handleMarkAllRead = async () => {
-    if (!token) return;
-    const ws = await apiFetch<WorkspacePayload>('/api/notifications/read-all', { method: 'POST' }, token).catch(() => null);
+    const ws = await apiFetch<WorkspacePayload>('/api/notifications/read-all', { method: 'POST' }, token).catch(
+      () => null
+    );
     if (ws) setWorkspace(ws);
   };
 
@@ -141,15 +187,25 @@ export default function App() {
     );
   }
 
-  if (!token || !workspace) {
-    return <AuthScreen onAuthenticated={handleAuthenticated} />;
+  if (!workspace) {
+    return (
+      <AuthScreen
+        onAuthenticated={handleAuthenticated}
+        initialResetToken={resetToken}
+        initialActivationError={activationError}
+        initialInviteCode={initialInviteCode}
+      />
+    );
   }
 
   if (!workspace.group) {
     return (
       <RoomOnboarding
-        token={token}
+        token={token || ''}
         workspace={workspace}
+        initialInviteCode={initialInviteCode}
+        activationNotice={activationNotice}
+        onDismissNotice={() => setActivationNotice(null)}
         onUpdated={handleWorkspaceUpdated}
         onLogout={handleLogout}
       />
@@ -355,38 +411,54 @@ export default function App() {
 
         {/* Viewport Content */}
         <main className="flex-1">
-          <div className="max-w-7xl mx-auto p-5 sm:p-8">
+          <div className="max-w-7xl mx-auto p-5 sm:p-8 space-y-5">
+            {activationNotice && (
+              <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 flex items-center justify-between gap-3 text-sm text-emerald-900">
+                <div className="flex items-center gap-2">
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                  <span>{activationNotice}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setActivationNotice(null)}
+                  className="text-xs font-semibold text-emerald-700 hover:underline"
+                >
+                  Dismiss
+                </button>
+              </div>
+            )}
+
             {activeTab === 'dashboard' && (
               <DashboardView
-                token={token}
+                token={token || ''}
                 workspace={workspace}
                 selectedMonth={selectedMonth}
-                onMonthChange={setSelectedMonth}
+                onMonthChange={refreshMonthWorkspace}
                 onOpenAddExpense={() => setShowAddExpense(true)}
                 onNavigate={navigate}
                 onUpdated={setWorkspace}
               />
             )}
             {activeTab === 'room' && (
-              <MyRoomView token={token} workspace={workspace} onUpdated={setWorkspace} />
+              <MyRoomView token={token || ''} workspace={workspace} onUpdated={setWorkspace} />
             )}
             {activeTab === 'expenses' && (
               <ExpensesView
-                token={token}
+                token={token || ''}
                 workspace={workspace}
                 onOpenAddExpense={() => setShowAddExpense(true)}
                 onUpdated={setWorkspace}
               />
             )}
             {activeTab === 'contributions' && (
-              <ContributionsView token={token} workspace={workspace} onUpdated={setWorkspace} />
+              <ContributionsView token={token || ''} workspace={workspace} onUpdated={setWorkspace} />
             )}
             {activeTab === 'settlements' && (
-              <SettlementsView token={token} workspace={workspace} onUpdated={setWorkspace} />
+              <SettlementsView token={token || ''} workspace={workspace} onUpdated={setWorkspace} />
             )}
-            {activeTab === 'reports' && <ReportsView token={token} workspace={workspace} />}
+            {activeTab === 'reports' && <ReportsView token={token || ''} workspace={workspace} />}
             {activeTab === 'profile' && (
-              <ProfileView token={token} workspace={workspace} onUpdated={setWorkspace} />
+              <ProfileView token={token || ''} workspace={workspace} onUpdated={setWorkspace} />
             )}
           </div>
         </main>
@@ -394,7 +466,7 @@ export default function App() {
 
       {showAddExpense && (
         <AddExpenseModal
-          token={token}
+          token={token || ''}
           currentUserId={workspace.user.id}
           categories={workspace.categories}
           members={workspace.members}

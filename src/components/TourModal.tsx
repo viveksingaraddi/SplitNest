@@ -59,11 +59,11 @@ export const TourModal: React.FC<TourModalProps> = ({ accountRole, userName, onC
       tip: 'Editing a share resets its status to Pending Verification for transparency.',
     },
     {
-      title: '5. Personal Alerts, Money to Pay & Paid History',
+      title: '5. Mobile UPI Pay, Alerts & Paid History',
       tab: 'settlements',
       icon: Bell,
       description:
-        'Check your personal bell notifications for new bills, share approvals, and payment confirmations. On Dashboard and Settlements, view Money You Need to Pay with the receiver’s QR code, mark payments as paid, and track your complete Paid History.',
+        'Check your personal bell and email notifications for new bills, share approvals, and payment confirmations. On Dashboard and Settlements, view Money You Need to Pay, open any mobile UPI app (GPay, PhonePe, Paytm, BHIM) or scan the receiver’s QR code, mark payments as paid, and track Paid History.',
       tip: 'Mark as Paid notifies the receiver, who then clicks Confirm Receipt to finalize.',
     },
   ];

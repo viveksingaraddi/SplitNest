@@ -1,8 +1,19 @@
+import 'dotenv/config';
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import express, { Request, Response, NextFunction } from 'express';
 import { createServer as createViteServer } from 'vite';
+import {
+  getMissingEmailSecrets,
+  isEmailConfigured,
+  sendActivationEmail,
+  sendExpenseSplitNotificationEmail,
+  sendPasswordResetEmail,
+  sendRoomInvitationEmail,
+  sendSettlementNotificationEmail,
+  sendWelcomeVerifiedEmail,
+} from './server/emailService.ts';
 
 const toPaise = (val: number): number => Math.round(Number(val) * 100);
 const fromPaise = (paise: number): number => Math.round(paise) / 100;
@@ -23,6 +34,11 @@ interface DbUser {
   accountRole: AccountRole;
   qrCodeDataUrl: string | null;
   tourCompleted: boolean;
+  emailVerified?: boolean;
+  activationTokenHash?: string | null;
+  activationExpiresAt?: string | null;
+  resetTokenHash?: string | null;
+  resetExpiresAt?: string | null;
   passwordHash: string;
   active: boolean;
   createdAt: string;
@@ -163,6 +179,12 @@ interface SplitNestDb {
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const DB_PATH = path.join(DATA_DIR, 'splitnest-ledger.json');
+const SESSIONS_PATH = path.join(DATA_DIR, 'sessions.json');
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+function sha256Hex(value: string): string {
+  return crypto.createHash('sha256').update(value).digest('hex');
+}
 
 function hashPassword(password: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -234,6 +256,14 @@ function loadDb(): SplitNestDb {
   return {
     ...createCleanDatabase(),
     ...parsed,
+    users: (parsed.users || []).map((u) => ({
+      ...u,
+      emailVerified: u.emailVerified ?? true,
+      activationTokenHash: u.activationTokenHash ?? null,
+      activationExpiresAt: u.activationExpiresAt ?? null,
+      resetTokenHash: u.resetTokenHash ?? null,
+      resetExpiresAt: u.resetExpiresAt ?? null,
+    })),
     invitations: parsed.invitations || [],
     notifications: parsed.notifications || [],
   };
@@ -274,27 +304,167 @@ function pushNotification(
   });
 }
 
-const sessions = new Map<string, number>();
+interface StoredSession {
+  tokenHash: string;
+  userId: number;
+  expiresAt: string;
+}
+
+function loadSessions(): StoredSession[] {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  if (!fs.existsSync(SESSIONS_PATH)) return [];
+  try {
+    const raw = fs.readFileSync(SESSIONS_PATH, 'utf8');
+    const now = Date.now();
+    return (JSON.parse(raw) as StoredSession[]).filter(
+      (s) => s.tokenHash && s.userId && new Date(s.expiresAt).getTime() > now
+    );
+  } catch {
+    return [];
+  }
+}
+
+function saveSessions(list: StoredSession[]): void {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  const tmp = `${SESSIONS_PATH}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(list, null, 2), 'utf8');
+  fs.renameSync(tmp, SESSIONS_PATH);
+}
+
+function createSession(userId: number): string {
+  const rawToken = crypto.randomBytes(32).toString('hex');
+  const expiresAt = new Date(Date.now() + 14 * 24 * 60 * 60 * 1000).toISOString();
+  const list = loadSessions();
+  list.push({ tokenHash: sha256Hex(rawToken), userId, expiresAt });
+  saveSessions(list);
+  return rawToken;
+}
+
+function revokeSession(rawToken: string): void {
+  if (!rawToken) return;
+  const hash = sha256Hex(rawToken);
+  const list = loadSessions().filter((s) => s.tokenHash !== hash);
+  saveSessions(list);
+}
+
+function parseCookies(req: Request): Record<string, string> {
+  const header = req.headers.cookie;
+  if (!header) return {};
+  const out: Record<string, string> = {};
+  for (const part of header.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (key) out[key] = decodeURIComponent(val);
+  }
+  return out;
+}
+
+function isHttpsRequest(req: Request): boolean {
+  return req.secure || req.headers['x-forwarded-proto'] === 'https';
+}
+
+function setSessionCookie(req: Request, res: Response, rawToken: string): void {
+  const maxAgeSec = 14 * 24 * 60 * 60;
+  const https = isHttpsRequest(req);
+  const parts = [
+    `splitnest_session=${encodeURIComponent(rawToken)}`,
+    'Path=/',
+    'HttpOnly',
+    `Max-Age=${maxAgeSec}`,
+    https ? 'SameSite=None' : 'SameSite=Lax',
+  ];
+  if (https) {
+    parts.push('Secure', 'Partitioned');
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function clearSessionCookie(req: Request, res: Response): void {
+  const https = isHttpsRequest(req);
+  const parts = [
+    'splitnest_session=',
+    'Path=/',
+    'HttpOnly',
+    'Max-Age=0',
+    https ? 'SameSite=None' : 'SameSite=Lax',
+  ];
+  if (https) {
+    parts.push('Secure', 'Partitioned');
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function getAppBaseUrl(req: Request): string {
+  const envUrl = (process.env.APP_URL || '').trim();
+  if (envUrl && envUrl !== 'MY_APP_URL') {
+    try {
+      const parsed = new URL(envUrl);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        return parsed.origin;
+      }
+    } catch {
+      // fall back to request host
+    }
+  }
+  const proto = isHttpsRequest(req) ? 'https' : 'http';
+  const rawHost = String(req.headers['x-forwarded-host'] || req.get('host') || 'localhost:3000').split(',')[0].trim();
+  const safeHost = /^[a-zA-Z0-9.-]+(:\d+)?$/.test(rawHost) ? rawHost : 'localhost:3000';
+  return `${proto}://${safeHost}`;
+}
 
 interface AuthedRequest extends Request {
   authUser?: DbUser;
+  authToken?: string;
 }
 
 function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
   const header = req.headers.authorization || '';
-  const token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
-  const userId = sessions.get(token);
-  if (!userId) {
+  const bearerToken = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
+  const cookies = parseCookies(req);
+  const cookieToken = cookies.splitnest_session || '';
+  const token = bearerToken || cookieToken;
+  const usedCookieOnly = !bearerToken && !!cookieToken;
+
+  if (usedCookieOnly && ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method.toUpperCase())) {
+    const customHdr = req.headers['x-requested-with'];
+    const origin = req.headers.origin;
+    const expectedHost = String(req.headers['x-forwarded-host'] || req.get('host') || '').split(',')[0].trim();
+    let originMatches = false;
+    if (origin && expectedHost) {
+      try {
+        originMatches = new URL(origin).host === expectedHost;
+      } catch {
+        originMatches = false;
+      }
+    }
+    if (customHdr !== 'SplitNest' && !originMatches) {
+      res.status(403).json({ error: 'Cross-site state change blocked.' });
+      return;
+    }
+  }
+
+  if (!token) {
     res.status(401).json({ error: 'Authentication required. Please sign in.' });
     return;
   }
+
+  const tokenHash = sha256Hex(token);
+  const session = loadSessions().find((s) => s.tokenHash === tokenHash);
+  if (!session) {
+    res.status(401).json({ error: 'Authentication required. Please sign in.' });
+    return;
+  }
+
   const db = loadDb();
-  const user = db.users.find((u) => u.id === userId && u.active);
+  const user = db.users.find((u) => u.id === session.userId && u.active);
   if (!user) {
     res.status(401).json({ error: 'Session expired.' });
     return;
   }
   req.authUser = user;
+  req.authToken = token;
   next();
 }
 
@@ -435,6 +605,7 @@ function buildWorkspace(db: SplitNestDb, user: DbUser, monthParam?: string) {
     accountRole: user.accountRole,
     qrCodeDataUrl: user.qrCodeDataUrl,
     tourCompleted: user.tourCompleted,
+    emailVerified: user.emailVerified ?? true,
     createdAt: user.createdAt,
   };
 
@@ -756,25 +927,29 @@ function buildWorkspace(db: SplitNestDb, user: DbUser, monthParam?: string) {
 
 async function startServer() {
   const app = express();
+  app.set('trust proxy', 1);
   app.use(express.json({ limit: '8mb' }));
 
   loadDb();
 
-  // Registration with explicit Role (ROOM_ADMIN or ROOM_MEMBER) & optional QR code
-  app.post('/api/auth/register', (req, res) => {
+  // Registration with Email Activation workflow (ROOM_ADMIN or ROOM_MEMBER)
+  app.post('/api/auth/register', async (req, res) => {
     try {
       const { fullName, email, phoneNumber, upiId, password, accountRole, qrCodeDataUrl } = req.body;
-      if (!fullName?.trim() || !email?.trim() || !password || password.length < 6) {
-        res.status(400).json({ error: 'Full name, valid email, and password (6+ chars) are required.' });
+      const normEmail = String(email || '').trim().toLowerCase();
+      if (!fullName?.trim() || !EMAIL_REGEX.test(normEmail) || !password || String(password).length < 6) {
+        res.status(400).json({ error: 'Full name, valid email address, and password (6+ chars) are required.' });
         return;
       }
       const role: AccountRole = accountRole === 'ROOM_ADMIN' ? 'ROOM_ADMIN' : 'ROOM_MEMBER';
       const db = loadDb();
-      const normEmail = email.trim().toLowerCase();
       if (db.users.some((u) => u.email.toLowerCase() === normEmail)) {
         res.status(400).json({ error: 'An account with this email already exists.' });
         return;
       }
+
+      const rawActivationToken = crypto.randomBytes(32).toString('hex');
+      const activationExpiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
 
       const id = nextId(db, 'users');
       const newUser: DbUser = {
@@ -786,7 +961,12 @@ async function startServer() {
         accountRole: role,
         qrCodeDataUrl: qrCodeDataUrl || null,
         tourCompleted: false,
-        passwordHash: hashPassword(password),
+        emailVerified: false,
+        activationTokenHash: sha256Hex(rawActivationToken),
+        activationExpiresAt,
+        resetTokenHash: null,
+        resetExpiresAt: null,
+        passwordHash: hashPassword(String(password)),
         active: true,
         createdAt: new Date().toISOString(),
       };
@@ -828,20 +1008,199 @@ async function startServer() {
         entityType: 'USER',
         entityId: id,
         action: 'REGISTER',
-        details: `Registered ${role === 'ROOM_ADMIN' ? 'Room Admin' : 'Room Member'} account ${normEmail}`,
+        details: `Registered ${role === 'ROOM_ADMIN' ? 'Room Admin' : 'Room Member'} account ${normEmail} (awaiting email activation)`,
         createdAt: new Date().toISOString(),
       });
       saveDb(db);
 
-      const token = crypto.randomBytes(32).toString('hex');
-      sessions.set(token, id);
-      res.json({ token, workspace: buildWorkspace(db, newUser) });
+      const activationUrl = `${getAppBaseUrl(req)}/?activate=${encodeURIComponent(rawActivationToken)}`;
+      const emailResult = await sendActivationEmail({
+        to: normEmail,
+        fullName: newUser.fullName,
+        accountRole: role,
+        activationUrl,
+      });
+
+      res.status(201).json({
+        requiresActivation: true,
+        email: normEmail,
+        emailSent: emailResult.sent,
+        emailConfigured: emailResult.configured,
+        missingSecrets: emailResult.configured ? [] : getMissingEmailSecrets(),
+        reason: emailResult.reason || null,
+      });
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });
     }
   });
 
-  // Login with Role verification (Room Admin vs Room Member)
+  // Resend Account Activation Email
+  app.post('/api/auth/resend-activation', async (req, res) => {
+    const normEmail = String(req.body?.email || '').trim().toLowerCase();
+    if (!EMAIL_REGEX.test(normEmail)) {
+      res.status(400).json({ error: 'Please provide a valid email address.' });
+      return;
+    }
+    const db = loadDb();
+    const user = db.users.find((u) => u.email.toLowerCase() === normEmail && u.active);
+    if (!user) {
+      res.json({
+        emailSent: true,
+        emailConfigured: isEmailConfigured(),
+        missingSecrets: isEmailConfigured() ? [] : getMissingEmailSecrets(),
+      });
+      return;
+    }
+    if (user.emailVerified) {
+      res.status(400).json({ error: 'This account is already activated. You can sign in now.' });
+      return;
+    }
+
+    const rawActivationToken = crypto.randomBytes(32).toString('hex');
+    user.activationTokenHash = sha256Hex(rawActivationToken);
+    user.activationExpiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+    saveDb(db);
+
+    const activationUrl = `${getAppBaseUrl(req)}/?activate=${encodeURIComponent(rawActivationToken)}`;
+    const emailResult = await sendActivationEmail({
+      to: user.email,
+      fullName: user.fullName,
+      accountRole: user.accountRole,
+      activationUrl,
+    });
+
+    res.json({
+      emailSent: emailResult.sent,
+      emailConfigured: emailResult.configured,
+      missingSecrets: emailResult.configured ? [] : getMissingEmailSecrets(),
+      reason: emailResult.reason || null,
+    });
+  });
+
+  // Activate Account via Email Token
+  app.post('/api/auth/activate', (req, res) => {
+    const rawToken = String(req.body?.token || '').trim();
+    if (!rawToken) {
+      res.status(400).json({ error: 'Activation token is missing.' });
+      return;
+    }
+    const tokenHash = sha256Hex(rawToken);
+    const db = loadDb();
+    const user = db.users.find((u) => u.active && u.activationTokenHash === tokenHash);
+    if (!user) {
+      res.status(400).json({ error: 'This activation link is invalid or has already been used.' });
+      return;
+    }
+    if (!user.activationExpiresAt || new Date(user.activationExpiresAt).getTime() < Date.now()) {
+      res.status(400).json({ error: 'This activation link has expired. Please request a new activation email.' });
+      return;
+    }
+
+    user.emailVerified = true;
+    user.activationTokenHash = null;
+    user.activationExpiresAt = null;
+    db.auditLogs.push({
+      id: nextId(db, 'auditLogs'),
+      groupId: null,
+      actorUserId: user.id,
+      entityType: 'USER',
+      entityId: user.id,
+      action: 'ACTIVATE_ACCOUNT',
+      details: `Email verified and activated for ${user.email}`,
+      createdAt: new Date().toISOString(),
+    });
+    saveDb(db);
+
+    const sessionToken = createSession(user.id);
+    setSessionCookie(req, res, sessionToken);
+
+    void sendWelcomeVerifiedEmail({
+      to: user.email,
+      fullName: user.fullName,
+      accountRole: user.accountRole,
+      appUrl: getAppBaseUrl(req),
+    });
+
+    res.json({ token: sessionToken, workspace: buildWorkspace(db, user) });
+  });
+
+  // Forgot Password -> Sends Reset Email
+  app.post('/api/auth/forgot-password', async (req, res) => {
+    const normEmail = String(req.body?.email || '').trim().toLowerCase();
+    if (!EMAIL_REGEX.test(normEmail)) {
+      res.status(400).json({ error: 'Please enter a valid email address.' });
+      return;
+    }
+    const db = loadDb();
+    const user = db.users.find((u) => u.email.toLowerCase() === normEmail && u.active);
+    if (!user) {
+      res.json({
+        ok: true,
+        emailConfigured: isEmailConfigured(),
+        missingSecrets: isEmailConfigured() ? [] : getMissingEmailSecrets(),
+      });
+      return;
+    }
+
+    const rawResetToken = crypto.randomBytes(32).toString('hex');
+    user.resetTokenHash = sha256Hex(rawResetToken);
+    user.resetExpiresAt = new Date(Date.now() + 60 * 60 * 1000).toISOString();
+    saveDb(db);
+
+    const resetUrl = `${getAppBaseUrl(req)}/?reset=${encodeURIComponent(rawResetToken)}`;
+    const emailResult = await sendPasswordResetEmail({
+      to: user.email,
+      fullName: user.fullName,
+      resetUrl,
+    });
+
+    res.json({
+      ok: true,
+      emailSent: emailResult.sent,
+      emailConfigured: emailResult.configured,
+      missingSecrets: emailResult.configured ? [] : getMissingEmailSecrets(),
+      reason: emailResult.reason || null,
+    });
+  });
+
+  // Reset Password via Email Token
+  app.post('/api/auth/reset-password', (req, res) => {
+    const rawToken = String(req.body?.token || '').trim();
+    const newPassword = String(req.body?.newPassword || '');
+    if (!rawToken || newPassword.length < 6) {
+      res.status(400).json({ error: 'Valid reset token and password (6+ characters) are required.' });
+      return;
+    }
+    const tokenHash = sha256Hex(rawToken);
+    const db = loadDb();
+    const user = db.users.find((u) => u.active && u.resetTokenHash === tokenHash);
+    if (!user || !user.resetExpiresAt || new Date(user.resetExpiresAt).getTime() < Date.now()) {
+      res.status(400).json({ error: 'Password reset link is invalid or has expired.' });
+      return;
+    }
+
+    user.passwordHash = hashPassword(newPassword);
+    user.emailVerified = true;
+    user.resetTokenHash = null;
+    user.resetExpiresAt = null;
+    db.auditLogs.push({
+      id: nextId(db, 'auditLogs'),
+      groupId: null,
+      actorUserId: user.id,
+      entityType: 'USER',
+      entityId: user.id,
+      action: 'RESET_PASSWORD',
+      details: `Password updated via email reset for ${user.email}`,
+      createdAt: new Date().toISOString(),
+    });
+    saveDb(db);
+
+    const sessionToken = createSession(user.id);
+    setSessionCookie(req, res, sessionToken);
+    res.json({ token: sessionToken, workspace: buildWorkspace(db, user) });
+  });
+
+  // Login with Role & Email Verification checks
   app.post('/api/auth/login', (req, res) => {
     const { email, password, accountRole } = req.body;
     if (!email || !password) {
@@ -861,15 +1220,26 @@ async function startServer() {
       });
       return;
     }
-    const token = crypto.randomBytes(32).toString('hex');
-    sessions.set(token, user.id);
+    if (user.emailVerified === false) {
+      res.status(403).json({
+        error: 'Please activate your account via the verification link sent to your email before signing in.',
+        code: 'EMAIL_NOT_VERIFIED',
+        email: user.email,
+      });
+      return;
+    }
+    const token = createSession(user.id);
+    setSessionCookie(req, res, token);
     res.json({ token, workspace: buildWorkspace(db, user) });
   });
 
   app.post('/api/auth/logout', (req, res) => {
     const header = req.headers.authorization || '';
-    const token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
-    if (token) sessions.delete(token);
+    const bearerToken = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
+    const cookieToken = parseCookies(req).splitnest_session || '';
+    revokeSession(bearerToken);
+    revokeSession(cookieToken);
+    clearSessionCookie(req, res);
     res.json({ ok: true });
   });
 
@@ -910,6 +1280,23 @@ async function startServer() {
     if (upiId !== undefined) user.upiId = String(upiId).trim();
     saveDb(db);
     res.json(buildWorkspace(db, user));
+  });
+
+  app.put('/api/profile/password', requireAuth, (req: AuthedRequest, res) => {
+    const { currentPassword, newPassword } = req.body;
+    if (!currentPassword || !newPassword || String(newPassword).length < 6) {
+      res.status(400).json({ error: 'Current password and new password (6+ chars) are required.' });
+      return;
+    }
+    const db = loadDb();
+    const user = db.users.find((u) => u.id === req.authUser!.id)!;
+    if (!verifyPassword(String(currentPassword), user.passwordHash)) {
+      res.status(401).json({ error: 'Current password is incorrect.' });
+      return;
+    }
+    user.passwordHash = hashPassword(String(newPassword));
+    saveDb(db);
+    res.json({ ok: true });
   });
 
   app.post('/api/profile/complete-tour', requireAuth, (req: AuthedRequest, res) => {
@@ -1003,11 +1390,12 @@ async function startServer() {
     res.json(buildWorkspace(db, user));
   });
 
-  // Room Admin sends invitation to a member's email
-  app.post('/api/groups/invitations', requireAuth, (req: AuthedRequest, res) => {
+  // Room Admin sends invitation to a member's email (with professional email notification)
+  app.post('/api/groups/invitations', requireAuth, async (req: AuthedRequest, res) => {
     const { invitedEmail, invitedName } = req.body;
-    if (!invitedEmail?.trim()) {
-      res.status(400).json({ error: 'Member email address is required.' });
+    const normEmail = String(invitedEmail || '').trim().toLowerCase();
+    if (!EMAIL_REGEX.test(normEmail)) {
+      res.status(400).json({ error: 'A valid member email address is required.' });
       return;
     }
     const db = loadDb();
@@ -1018,7 +1406,6 @@ async function startServer() {
       return;
     }
     const group = db.groups.find((g) => g.id === actorGm.groupId)!;
-    const normEmail = invitedEmail.trim().toLowerCase();
 
     const alreadyActive = db.groupMembers.some((gm) => {
       if (gm.groupId !== group.id || !gm.active) return false;
@@ -1039,12 +1426,13 @@ async function startServer() {
     }
 
     const invId = nextId(db, 'invitations');
+    const cleanInvitedName = invitedName?.trim() || normEmail.split('@')[0];
     db.invitations.push({
       id: invId,
       groupId: group.id,
       invitedByUserId: actor.id,
       invitedEmail: normEmail,
-      invitedName: invitedName?.trim() || normEmail.split('@')[0],
+      invitedName: cleanInvitedName,
       status: 'PENDING',
       createdAt: new Date().toISOString(),
       respondedAt: null,
@@ -1074,7 +1462,49 @@ async function startServer() {
       createdAt: new Date().toISOString(),
     });
     saveDb(db);
-    res.json(buildWorkspace(db, actor));
+
+    const joinUrl = `${getAppBaseUrl(req)}/?invite=${encodeURIComponent(group.inviteCode)}`;
+    const emailDelivery = await sendRoomInvitationEmail({
+      to: normEmail,
+      invitedName: cleanInvitedName,
+      inviterName: actor.fullName,
+      groupName: group.groupName,
+      addressLabel: group.addressLabel,
+      inviteCode: group.inviteCode,
+      joinUrl,
+    });
+
+    res.json({ ...buildWorkspace(db, actor), emailDelivery });
+  });
+
+  app.post('/api/groups/invitations/:id/resend', requireAuth, async (req: AuthedRequest, res) => {
+    const invId = Number(req.params.id);
+    const db = loadDb();
+    const actor = db.users.find((u) => u.id === req.authUser!.id)!;
+    const actorGm = db.groupMembers.find((gm) => gm.userId === actor.id && gm.active);
+    if (!actorGm || actorGm.role !== 'GROUP_ADMIN') {
+      res.status(403).json({ error: 'Only Room Admins can resend invitations.' });
+      return;
+    }
+    const group = db.groups.find((g) => g.id === actorGm.groupId)!;
+    const inv = db.invitations.find((i) => i.id === invId && i.groupId === group.id && i.status === 'PENDING');
+    if (!inv) {
+      res.status(404).json({ error: 'Pending invitation not found.' });
+      return;
+    }
+
+    const joinUrl = `${getAppBaseUrl(req)}/?invite=${encodeURIComponent(group.inviteCode)}`;
+    const emailDelivery = await sendRoomInvitationEmail({
+      to: inv.invitedEmail,
+      invitedName: inv.invitedName,
+      inviterName: actor.fullName,
+      groupName: group.groupName,
+      addressLabel: group.addressLabel,
+      inviteCode: group.inviteCode,
+      joinUrl,
+    });
+
+    res.json({ ...buildWorkspace(db, actor), emailDelivery });
   });
 
   app.post('/api/groups/invitations/:id/accept', requireAuth, (req: AuthedRequest, res) => {
@@ -1407,6 +1837,31 @@ async function startServer() {
         createdAt: new Date().toISOString(),
       });
       saveDb(db);
+
+      const group = db.groups.find((g) => g.id === actorGm.groupId);
+      const cat = db.categories.find((c) => c.id === Number(categoryId));
+      const appUrl = getAppBaseUrl(req);
+      for (const sp of splits) {
+        if (!sp.excluded && sp.shareAmount > 0 && sp.userId !== payer.id) {
+          const member = db.users.find((u) => u.id === sp.userId);
+          if (member && member.emailVerified !== false) {
+            void sendExpenseSplitNotificationEmail({
+              to: member.email,
+              memberName: member.fullName,
+              payerName: payer.fullName,
+              groupName: group?.groupName || 'Shared Room',
+              title: title.trim(),
+              categoryName: cat?.name || 'Household',
+              totalAmountInr: `₹${numericAmount.toFixed(2)}`,
+              memberShareInr: `₹${sp.shareAmount.toFixed(2)}`,
+              expenseDate: expenseDate || new Date().toISOString().slice(0, 10),
+              statusLabel: 'Pending Verification',
+              appUrl,
+            });
+          }
+        }
+      }
+
       res.json(buildWorkspace(db, actor));
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
@@ -1580,6 +2035,31 @@ async function startServer() {
       createdAt: new Date().toISOString(),
     });
     saveDb(db);
+
+    const group = db.groups.find((g) => g.id === actorGm.groupId);
+    const cat = db.categories.find((c) => c.id === exp.categoryId);
+    const appUrl = getAppBaseUrl(req);
+    for (const sp of existingSplits) {
+      if (!sp.excluded && sp.shareAmount > 0 && sp.userId !== exp.paidByUserId) {
+        const member = db.users.find((u) => u.id === sp.userId);
+        if (member && member.emailVerified !== false) {
+          void sendExpenseSplitNotificationEmail({
+            to: member.email,
+            memberName: member.fullName,
+            payerName: payer?.fullName || 'Roommate',
+            groupName: group?.groupName || 'Shared Room',
+            title: exp.title,
+            categoryName: cat?.name || 'Household',
+            totalAmountInr: `₹${exp.amount.toFixed(2)}`,
+            memberShareInr: `₹${sp.shareAmount.toFixed(2)}`,
+            expenseDate: exp.expenseDate,
+            statusLabel: exp.verificationStatus === 'VERIFIED' ? 'Verified' : 'Edit Requested',
+            appUrl,
+          });
+        }
+      }
+    }
+
     res.json(buildWorkspace(db, actor));
   });
 
@@ -1658,6 +2138,36 @@ async function startServer() {
     res.json(buildWorkspace(db, actor));
   });
 
+  app.delete('/api/contributions/:id', requireAuth, (req: AuthedRequest, res) => {
+    const contribId = Number(req.params.id);
+    const db = loadDb();
+    const actor = db.users.find((u) => u.id === req.authUser!.id)!;
+    const actorGm = db.groupMembers.find((gm) => gm.userId === actor.id && gm.active);
+    const idx = db.contributions.findIndex((c) => c.id === contribId);
+    if (!actorGm || idx === -1 || db.contributions[idx].groupId !== actorGm.groupId) {
+      res.status(404).json({ error: 'Contribution record not found.' });
+      return;
+    }
+    const target = db.contributions[idx];
+    if (actorGm.role !== 'GROUP_ADMIN' && target.userId !== actor.id) {
+      res.status(403).json({ error: 'Only the contributor or Room Admin can delete this deposit.' });
+      return;
+    }
+    db.contributions.splice(idx, 1);
+    db.auditLogs.push({
+      id: nextId(db, 'auditLogs'),
+      groupId: actorGm.groupId,
+      actorUserId: actor.id,
+      entityType: 'CONTRIBUTION',
+      entityId: contribId,
+      action: 'DELETE_CONTRIBUTION',
+      details: `Removed ₹${target.amount.toFixed(2)} deposit (${target.fundType})`,
+      createdAt: new Date().toISOString(),
+    });
+    saveDb(db);
+    res.json(buildWorkspace(db, actor));
+  });
+
   // Two-Step Settlement Workflow with Notifications
   app.post('/api/settlements/mark-paid', requireAuth, (req: AuthedRequest, res) => {
     const { receiverUserId, amount, paymentMethod, referenceNote, idempotencyKey } = req.body;
@@ -1728,6 +2238,22 @@ async function startServer() {
       createdAt: nowIso,
     });
     saveDb(db);
+
+    const group = db.groups.find((g) => g.id === actorGm.groupId);
+    if (receiver.emailVerified !== false) {
+      void sendSettlementNotificationEmail({
+        to: receiver.email,
+        recipientName: receiver.fullName,
+        counterpartyName: actor.fullName,
+        groupName: group?.groupName || 'Shared Room',
+        amountInr: `₹${numericAmount.toFixed(2)}`,
+        paymentMethod: paymentMethod || 'UPI QR',
+        referenceNote: referenceNote?.trim() || 'Manual UPI payment recorded',
+        kind: 'MARKED_PAID',
+        appUrl: getAppBaseUrl(req),
+      });
+    }
+
     res.json(buildWorkspace(db, actor));
   });
 
@@ -1776,22 +2302,110 @@ async function startServer() {
       createdAt: new Date().toISOString(),
     });
     saveDb(db);
+
+    const group = db.groups.find((g) => g.id === actorGm.groupId);
+    if (payer && payer.emailVerified !== false) {
+      void sendSettlementNotificationEmail({
+        to: payer.email,
+        recipientName: payer.fullName,
+        counterpartyName: actor.fullName,
+        groupName: group?.groupName || 'Shared Room',
+        amountInr: `₹${settlement.amount.toFixed(2)}`,
+        paymentMethod: settlement.paymentMethod,
+        referenceNote: settlement.referenceNote,
+        kind: 'CONFIRMED',
+        appUrl: getAppBaseUrl(req),
+      });
+    }
+
     res.json(buildWorkspace(db, actor));
   });
 
-  // CSV Export
+  app.post('/api/settlements/:id/dispute', requireAuth, (req: AuthedRequest, res) => {
+    const settlementId = Number(req.params.id);
+    const reason = String(req.body?.reason || '').trim();
+    const db = loadDb();
+    const actor = db.users.find((u) => u.id === req.authUser!.id)!;
+    const actorGm = db.groupMembers.find((gm) => gm.userId === actor.id && gm.active);
+    const settlement = db.settlements.find((s) => s.id === settlementId);
+    if (!actorGm || !settlement || settlement.groupId !== actorGm.groupId) {
+      res.status(404).json({ error: 'Settlement record not found.' });
+      return;
+    }
+    if (settlement.receiverUserId !== actor.id) {
+      res.status(403).json({ error: 'Only the payment receiver can flag a payment.' });
+      return;
+    }
+    if (settlement.status !== 'MARKED_PAID') {
+      res.status(400).json({ error: 'Only pending marked payments can be flagged.' });
+      return;
+    }
+    settlement.status = 'DISPUTED';
+    if (reason) {
+      settlement.referenceNote = `${settlement.referenceNote ? `${settlement.referenceNote} · ` : ''}Disputed: ${reason}`;
+    }
+    const payer = db.users.find((u) => u.id === settlement.payerUserId);
+    if (payer) {
+      pushNotification(
+        db,
+        payer.id,
+        actorGm.groupId,
+        'Payment Not Received Yet',
+        `${actor.fullName} flagged ₹${settlement.amount.toFixed(2)} as not received${reason ? `: ${reason}` : '.'}`,
+        'PAYMENT_DISPUTED',
+        'settlements'
+      );
+    }
+    db.auditLogs.push({
+      id: nextId(db, 'auditLogs'),
+      groupId: actorGm.groupId,
+      actorUserId: actor.id,
+      entityType: 'SETTLEMENT',
+      entityId: settlement.id,
+      action: 'DISPUTE_SETTLEMENT',
+      details: `${actor.fullName} flagged ₹${settlement.amount.toFixed(2)} from ${payer?.fullName || 'member'} as not received`,
+      createdAt: new Date().toISOString(),
+    });
+    saveDb(db);
+
+    const group = db.groups.find((g) => g.id === actorGm.groupId);
+    if (payer && payer.emailVerified !== false) {
+      void sendSettlementNotificationEmail({
+        to: payer.email,
+        recipientName: payer.fullName,
+        counterpartyName: actor.fullName,
+        groupName: group?.groupName || 'Shared Room',
+        amountInr: `₹${settlement.amount.toFixed(2)}`,
+        paymentMethod: settlement.paymentMethod,
+        referenceNote: settlement.referenceNote,
+        kind: 'DISPUTED',
+        appUrl: getAppBaseUrl(req),
+      });
+    }
+
+    res.json(buildWorkspace(db, actor));
+  });
+
+  // CSV Export (supports optional ?month=YYYY-MM)
   app.get('/api/reports/export/csv', requireAuth, (req: AuthedRequest, res) => {
     const db = loadDb();
+    const monthFilter = typeof req.query.month === 'string' ? req.query.month.trim() : '';
     const workspace = buildWorkspace(db, req.authUser!);
+    const rows = monthFilter
+      ? workspace.expenses.filter((e) => e.expenseDate.startsWith(monthFilter))
+      : workspace.expenses;
     const lines = ['ID,Date,Title,Category,Paid By,Split Type,Verification,Amount (INR)'];
-    for (const e of workspace.expenses) {
+    for (const e of rows) {
       const escapedTitle = `"${e.title.replace(/"/g, '""')}"`;
       lines.push(
         `${e.id},${e.expenseDate},${escapedTitle},${e.categoryName},${e.paidByName},${e.splitType},${e.verificationStatus},${e.amount.toFixed(2)}`
       );
     }
     res.setHeader('Content-Type', 'text/csv');
-    res.setHeader('Content-Disposition', 'attachment; filename="splitnest-expenses.csv"');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="splitnest-expenses${monthFilter ? `-${monthFilter}` : ''}.csv"`
+    );
     res.send(lines.join('\n'));
   });
 

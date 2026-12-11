@@ -1,6 +1,8 @@
 import React, { useState } from 'react';
-import { Copy, Check, MailPlus, UserMinus, Settings, QrCode, X } from 'lucide-react';
+import { Copy, Check, MailPlus, UserMinus, Settings, QrCode, RefreshCw } from 'lucide-react';
 import { apiFetch, formatInr } from '../utils/format';
+import { isValidUpiId } from '../utils/upi';
+import { UpiPayModal } from './UpiPayModal';
 import type { GroupMemberView, WorkspacePayload } from '../types/splitnest';
 
 interface MyRoomViewProps {
@@ -46,9 +48,41 @@ export const MyRoomView: React.FC<MyRoomViewProps> = ({ token, workspace, onUpda
         },
         token
       );
+      const sentEmail = inviteEmail;
       setInviteEmail('');
       setInviteName('');
-      setMessage(`Invitation sent to ${inviteEmail}. When they log in or register with that email, they can accept and access the room.`);
+      if (ws.emailDelivery?.sent) {
+        setMessage(`Invitation email sent to ${sentEmail}. They can join directly from the email link or when signing in.`);
+      } else if (ws.emailDelivery && !ws.emailDelivery.configured) {
+        setMessage(
+          `In-app invitation created for ${sentEmail} (Invite Code: ${group.inviteCode}). Email delivery requires SMTP credentials in Secrets.`
+        );
+      } else {
+        setMessage(`Invitation saved for ${sentEmail}. ${ws.emailDelivery?.reason || ''}`.trim());
+      }
+      onUpdated(ws);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleResendInvite = async (invId: number, emailAddr: string) => {
+    setError(null);
+    setMessage(null);
+    setBusy(true);
+    try {
+      const ws = await apiFetch<WorkspacePayload>(
+        `/api/groups/invitations/${invId}/resend`,
+        { method: 'POST' },
+        token
+      );
+      if (ws.emailDelivery?.sent) {
+        setMessage(`Invitation email resent to ${emailAddr}.`);
+      } else {
+        setError(ws.emailDelivery?.reason || 'SMTP credentials are required to send invitation emails.');
+      }
       onUpdated(ws);
     } catch (err) {
       setError((err as Error).message);
@@ -194,14 +228,14 @@ export const MyRoomView: React.FC<MyRoomViewProps> = ({ token, workspace, onUpda
                     {m.role === 'GROUP_ADMIN' ? 'Room Admin' : 'Room Member'}
                   </td>
                   <td className="py-3 text-xs">
-                    {m.qrCodeDataUrl ? (
+                    {m.qrCodeDataUrl || isValidUpiId(m.upiId) ? (
                       <button
                         type="button"
                         onClick={() => setQrModalMember(m)}
                         className="inline-flex items-center gap-1 text-emerald-700 font-semibold hover:underline"
                       >
                         <QrCode className="w-3.5 h-3.5" />
-                        <span>View QR</span>
+                        <span>{m.qrCodeDataUrl ? 'QR & UPI Pay' : 'Pay UPI'}</span>
                       </button>
                     ) : (
                       <span className="text-amber-700 font-medium">Not uploaded</span>
@@ -299,14 +333,25 @@ export const MyRoomView: React.FC<MyRoomViewProps> = ({ token, workspace, onUpda
                         <span className="text-slate-500"> · {inv.status}</span>
                       </div>
                       {inv.status === 'PENDING' && (
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() => handleRevokeInvite(inv.id)}
-                          className="text-red-700 hover:underline font-medium"
-                        >
-                          Revoke
-                        </button>
+                        <div className="flex items-center gap-3">
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => handleResendInvite(inv.id, inv.invitedEmail)}
+                            className="text-slate-700 hover:text-slate-900 font-medium inline-flex items-center gap-1"
+                          >
+                            <RefreshCw className="w-3 h-3" />
+                            <span>Resend Email</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => handleRevokeInvite(inv.id)}
+                            className="text-red-700 hover:underline font-medium"
+                          >
+                            Revoke
+                          </button>
+                        </div>
                       )}
                     </div>
                   ))}
@@ -363,31 +408,14 @@ export const MyRoomView: React.FC<MyRoomViewProps> = ({ token, workspace, onUpda
         </div>
       )}
 
-      {qrModalMember && qrModalMember.qrCodeDataUrl && (
-        <div
-          className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4"
-          onClick={() => setQrModalMember(null)}
-        >
-          <div
-            className="bg-white border border-slate-200 rounded-xl p-6 max-w-sm w-full text-center space-y-4"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between">
-              <div className="text-sm font-bold text-slate-900">{qrModalMember.fullName}&apos;s Payment QR</div>
-              <button type="button" onClick={() => setQrModalMember(null)} className="text-slate-400 hover:text-slate-700">
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <img
-              src={qrModalMember.qrCodeDataUrl}
-              alt={`${qrModalMember.fullName} QR`}
-              className="w-56 h-56 mx-auto object-contain rounded-lg border border-slate-200 p-2"
-            />
-            {qrModalMember.upiId && (
-              <div className="text-xs font-mono text-slate-600">UPI ID: {qrModalMember.upiId}</div>
-            )}
-          </div>
-        </div>
+      {qrModalMember && (
+        <UpiPayModal
+          payeeName={qrModalMember.fullName}
+          upiId={qrModalMember.upiId}
+          qrCodeDataUrl={qrModalMember.qrCodeDataUrl}
+          note={`SplitNest ${group.groupName}`}
+          onClose={() => setQrModalMember(null)}
+        />
       )}
     </div>
   );

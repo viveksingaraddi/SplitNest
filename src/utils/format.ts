@@ -16,6 +16,20 @@ export function formatMonthLabel(ym: string): string {
   });
 }
 
+export class ApiError extends Error {
+  status: number;
+  code?: string;
+  email?: string;
+
+  constructor(message: string, status: number, code?: string, email?: string) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+    this.email = email;
+  }
+}
+
 export async function apiFetch<T>(
   url: string,
   options: RequestInit = {},
@@ -23,15 +37,25 @@ export async function apiFetch<T>(
 ): Promise<T> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
+    'X-Requested-With': 'SplitNest',
     ...((options.headers as Record<string, string>) || {}),
   };
   if (token) {
     headers.Authorization = `Bearer ${token}`;
   }
-  const res = await fetch(url, { ...options, headers });
+  const res = await fetch(url, {
+    ...options,
+    credentials: 'include',
+    headers,
+  });
   if (!res.ok) {
     const body = await res.json().catch(() => ({ error: 'Request failed' }));
-    throw new Error(body.error || body.message || `HTTP ${res.status}`);
+    throw new ApiError(
+      body.error || body.message || `HTTP ${res.status}`,
+      res.status,
+      body.code,
+      body.email
+    );
   }
   return res.json() as Promise<T>;
 }

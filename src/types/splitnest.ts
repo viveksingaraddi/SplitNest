@@ -13,6 +13,7 @@ export interface UserProfile {
   accountRole: AccountRole;
   qrCodeDataUrl: string | null;
   tourCompleted: boolean;
+  emailVerified?: boolean;
   createdAt: string;
 }
 
@@ -189,6 +190,12 @@ export interface DashboardSummary {
   monthlyTrend: Array<{ month: string; expenses: number; contributions: number }>;
 }
 
+export interface EmailDeliveryResult {
+  sent: boolean;
+  configured: boolean;
+  reason?: string | null;
+}
+
 export interface WorkspacePayload {
   user: UserProfile;
   group: RoomGroup | null;
@@ -203,4 +210,5 @@ export interface WorkspacePayload {
   notifications: NotificationView[];
   auditLogs: AuditLogView[];
   dashboard: DashboardSummary | null;
+  emailDelivery?: EmailDeliveryResult;
 }

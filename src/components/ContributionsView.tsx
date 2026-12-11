@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from 'react';
+import { Trash2 } from 'lucide-react';
 import { apiFetch, formatInr, formatMonthLabel } from '../utils/format';
 import type { WorkspacePayload } from '../types/splitnest';
 
@@ -24,8 +25,10 @@ export const ContributionsView: React.FC<ContributionsViewProps> = ({
   const [fundType, setFundType] = useState('Common Grocery Fund');
   const [notes, setNotes] = useState('');
   const [monthFilter, setMonthFilter] = useState<string>('ALL');
+  const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const isAdmin = workspace.myRole === 'GROUP_ADMIN';
 
   const months = useMemo(
     () =>
@@ -85,6 +88,17 @@ export const ContributionsView: React.FC<ContributionsViewProps> = ({
       setError((err as Error).message);
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handleDelete = async (id: number) => {
+    setError(null);
+    try {
+      const ws = await apiFetch<WorkspacePayload>(`/api/contributions/${id}`, { method: 'DELETE' }, token);
+      setConfirmDeleteId(null);
+      onUpdated(ws);
+    } catch (err) {
+      setError((err as Error).message);
     }
   };
 
@@ -220,23 +234,60 @@ export const ContributionsView: React.FC<ContributionsViewProps> = ({
                 <th className="text-left py-2.5 font-semibold">Roommate</th>
                 <th className="text-left py-2.5 font-semibold">Fund & Notes</th>
                 <th className="text-right py-2.5 font-semibold">Amount</th>
+                <th className="text-right py-2.5 font-semibold">Action</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {filtered.map((c) => (
-                <tr key={c.id} className="hover:bg-slate-50/70">
-                  <td className="py-2.5 font-mono tabular-nums text-xs text-slate-500">{c.contributionDate}</td>
-                  <td className="py-2.5 font-mono tabular-nums text-xs text-slate-600">{c.contributionMonth}</td>
-                  <td className="py-2.5 font-semibold text-slate-900">{c.userName}</td>
-                  <td className="py-2.5 text-xs text-slate-600">
-                    {c.fundType}
-                    {c.notes ? ` · ${c.notes}` : ''}
-                  </td>
-                  <td className="py-2.5 text-right font-mono tabular-nums font-bold text-emerald-700">
-                    {formatInr(c.amount)}
-                  </td>
-                </tr>
-              ))}
+              {filtered.map((c) => {
+                const canDelete = isAdmin || c.userId === workspace.user.id;
+                return (
+                  <tr key={c.id} className="hover:bg-slate-50/70">
+                    <td className="py-2.5 font-mono tabular-nums text-xs text-slate-500">{c.contributionDate}</td>
+                    <td className="py-2.5 font-mono tabular-nums text-xs text-slate-600">{c.contributionMonth}</td>
+                    <td className="py-2.5 font-semibold text-slate-900">{c.userName}</td>
+                    <td className="py-2.5 text-xs text-slate-600">
+                      {c.fundType}
+                      {c.notes ? ` · ${c.notes}` : ''}
+                    </td>
+                    <td className="py-2.5 text-right font-mono tabular-nums font-bold text-emerald-700">
+                      {formatInr(c.amount)}
+                    </td>
+                    <td className="py-2.5 text-right whitespace-nowrap">
+                      {canDelete ? (
+                        confirmDeleteId === c.id ? (
+                          <div className="inline-flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => handleDelete(c.id)}
+                              className="px-2 py-0.5 text-[11px] font-semibold bg-red-600 text-white rounded"
+                            >
+                              Confirm
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteId(null)}
+                              className="px-1.5 py-0.5 text-[11px] text-slate-600"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteId(c.id)}
+                            title="Remove Deposit"
+                            className="p-1 text-slate-400 hover:text-red-700 rounded hover:bg-red-50"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )
+                      ) : (
+                        <span className="text-xs text-slate-300">—</span>
+                      )}
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>
