@@ -1,0 +1,6 @@
+{
+  "name": "SplitNest",
+  "description": "Shared accommodation expense tracking, automatic splitting, monthly contributions, and settlement management system.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
